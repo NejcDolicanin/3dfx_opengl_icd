@@ -52,6 +52,15 @@ extern void __fastcall hwLoadColorMask(__GLcontext *gc);
 extern void __fastcall hwValidateFog(__GLcontext *gc);
 extern void __fastcall hwValidateFinish(__GLcontext *gc);
 
+/* The fast path draws without the generic vertex / triangle / point / line procs and replaces the render procs, and
+** the generic pickers only run on their own dirty bits.  So the first validation that leaves the fast path picks
+** them all: after a texture the card cannot take (which dirties the texture state only) the generic path otherwise
+** drew with procs that were stale or had never been picked (Jedi Outcast: a call through 0).  Not in the original. */
+static __GLcontext *s_genericProcsGc;           /* the gc whose generic procs are current */
+#define FAST_PATH_TAKEN(gc)     { if (s_genericProcsGc == (gc)) s_genericProcsGc = NULL; }
+#define GENERIC_PATH_TAKEN(gc)  { if (s_genericProcsGc != (gc)) { s_genericProcsGc = (gc); \
+                                    (gc)->dirtyMask |= __GL_DIRTY_LINE | __GL_DIRTY_POLYGON | __GL_DIRTY_POINT; } }
+
 /* 69015850 (size 1000) -- __glSSTValidate: procs.validate of the hardware path: the Glide fast path when the state
 ** allows it (filled polygons both sides, no clip planes, GL_RENDER into the back buffer, no stipple / logic op ...),
 ** else the generic pickers */
@@ -67,6 +76,7 @@ void __fastcall __glSSTValidate(__GLcontext *gc)
         || gc->renderMode != GL_RENDER
         || gc->state.raster.drawBuffer != GL_BACK
         || (enables & (__GL_POLYGON_STIPPLE_ENABLE | __GL_SCISSOR_TEST_ENABLE | __GL_STENCIL_TEST_ENABLE))) {
+        GENERIC_PATH_TAKEN(gc);
         (*gc->procs.pickAllProcsPhase2)(gc);
         if (gc->hwcx.swRendering) {
             (*gc->procs.validate)(gc);
@@ -142,8 +152,10 @@ void __fastcall __glSSTValidate(__GLcontext *gc)
             SET_IMM(gc, 0xb0, 4, gc->hwcx.genCode[8]);
         }
         CALL1(hwPickRenderProcs, gc);
+        FAST_PATH_TAKEN(gc);
     } else {
         if (!texDone) gc->dirtyMask |= __GL_DIRTY_HWTEXTURE_ICD;
+        GENERIC_PATH_TAKEN(gc);
         (*gc->procs.pickAllProcsPhase2)(gc);
         if (gc->hwcx.swRendering) {
             (*gc->procs.validate)(gc);
@@ -383,7 +395,9 @@ void __fastcall __glSSTValidateWindowed(__GLcontext *gc)
             SET_IMM(gc, 0xb0, 4, gc->hwcx.genCode[8]);
         }
         CALL1(hwPickRenderProcs, gc);
+        FAST_PATH_TAKEN(gc);
     } else {
+        GENERIC_PATH_TAKEN(gc);
         SET_IMM(gc, 0x20, 3, __glsstim_Begin);
         SET_IMM(gc, 0xb0, 4, __glsstim_End);
         SET_IMM(gc, 0x208, 0, __glim_Vertex2fv);

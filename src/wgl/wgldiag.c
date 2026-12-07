@@ -64,6 +64,7 @@ static BOOL icdTraceWhere(char *out, DWORD a)
 
 static LPTOP_LEVEL_EXCEPTION_FILTER s_icdPrevFilter;
 static LONG s_icdFaults;
+static void icdCrashCalls(void);
 
 /* unhandled exception: log code, registers, code bytes and the module addresses on the stack; then the game's filter */
 static LONG WINAPI icdTraceFilter(EXCEPTION_POINTERS *ep)
@@ -102,6 +103,7 @@ static LONG WINAPI icdTraceFilter(EXCEPTION_POINTERS *ep)
             icdTraceRaw(line);
             found++;
         }
+        if (s_icdFaults == 1) icdCrashCalls();
     }
     return s_icdPrevFilter != NULL ? s_icdPrevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -125,17 +127,21 @@ void icdTraceArmFilter(void)
 ** (0x2xxxx). */
 extern const char *g_glEntryNames[0x150];
 #define ICD_CAPCAP  (1u << 19)
-static DWORD *s_cap;
-static DWORD s_capN, s_capFrame;
+#define ICD_RINGCAP (1u << 12)                  /* outside a capture: the last calls, for C:\GLCRASH.LOG */
+static DWORD *s_cap, *s_ring;
+static DWORD s_capN, s_capFrame, s_ringN;
 static int s_capOn, s_capKey = -1, s_thunksBuilt;
 static DWORD *s_realTable;
 static DWORD s_proxy[__GL_TAB_ENTRIES];
 static BYTE s_postArg[__GL_TAB_ENTRIES];        /* glGet-style slots: 0xff result only, n: also the words at arg n */
 static struct { DWORD ret, slot, ptr; } s_post[16];
 static int s_postN;
+static DWORD s_slotVertexPointer, s_slotTexImage2D, s_slotTexSubImage2D;
+static DWORD s_vp[4];                           /* the last glVertexPointer: size, type, stride, pointer */
 
 static DWORD *icdCapRec(void)
 {
+    if (!s_capOn) return s_ring != NULL ? s_ring + (s_ringN++ & (ICD_RINGCAP - 1)) * 8 : NULL;
     if (s_cap == NULL || s_capN >= ICD_CAPCAP) return NULL;
     return s_cap + s_capN++ * 8;
 }
@@ -167,6 +173,124 @@ static void icdCapState(DWORD slot)
     }
     r[7] = gc->hwcx.sharedPaletteLoaded | (gc->fx.numTMUs << 8) | ((gc->hwcx.swTriangles & 0xff) << 16) |
            ((gc->hwcx.swRendering & 0xff) << 24);     /* sw: triangles / everything on the software rasteriser */
+    {   /* unit 0's texture: size, filters, wraps, levels */
+        __GLtextureICD *t = gc->fx.numTMUs > 0 ? __glCurrentTexture(gc, 0) : NULL;
+        if (t == NULL || t->level[0] == NULL || (r = icdCapRec()) == NULL) return;
+        r[0] = 0x80000 | slot;
+        r[1] = (DWORD)t->level[0]->width; r[2] = (DWORD)t->level[0]->height;
+        r[3] = t->params.minFilter; r[4] = t->params.magFilter;
+        r[5] = t->params.sWrapMode; r[6] = t->params.tWrapMode;
+        r[7] = (DWORD)t->maxLevel;
+    }
+}
+
+static BOOL icdCapWrite(const char *name, DWORD *base, DWORD first, DWORD count, DWORD mask);
+
+/* the texture bound to unit u, for the crash records */
+static void icdTraceTexture(__GLcontext *gc, int u)
+{
+    __GLtextureICD *t = u < gc->fx.numTMUs ? __glCurrentTexture(gc, u) : NULL;
+    __GLtextureFxICD *f = (__GLtextureFxICD *)t;
+    if (t == NULL || IsBadReadPtr(t, sizeof(*f)) || IsBadReadPtr(t->level[0], sizeof(*t->level[0]))) return;
+    icdTrace("  texture unit", (DWORD)u);
+    icdTrace("    name", t->name);
+    icdTrace("    enables", gc->state.enables.texture[u]);
+    icdTrace("    level 0 width", (DWORD)t->level[0]->width);
+    icdTrace("    level 0 height", (DWORD)t->level[0]->height);
+    icdTrace("    level 0 border", (DWORD)t->level[0]->border);
+    icdTrace("    level 0 base format", (DWORD)t->level[0]->baseFormat);
+    icdTrace("    level 0 buffer", (DWORD)t->level[0]->buffer);
+    icdTrace("    level 0 compressed image", (DWORD)t->level[0]->compressedImage);
+    icdTrace("    Glide format", (DWORD)f->format);
+    icdTrace("    max level", (DWORD)t->maxLevel);
+    icdTrace("    wrap s", t->params.sWrapMode);
+    icdTrace("    wrap t", t->params.tWrapMode);
+    icdTrace("    min filter", t->params.minFilter);
+    icdTrace("    mag filter", t->params.magFilter);
+    icdTrace("    border colour r", *(const DWORD *)&t->params.borderColor.r);
+    icdTrace("    border colour a", *(const DWORD *)&t->params.borderColor.a);
+    icdTrace("    hwHandle 0", (DWORD)t->hwHandle[0]);
+    icdTrace("    onTmu 0", (DWORD)f->onTmu[0]);
+}
+
+/* before every GL call: the quad / polygon vertex procs are set by every pick and never cleared, so finding them
+** cleared means something wrote over the gc during the call before this one.  Logged once, with the extent of the
+** zeroes and the calls up to here (C:\GLWIPE.LOG) */
+static void icdTraceWipeCheck(DWORD slot)
+{
+    static int done;
+    static __GLcontext *had;         /* the gc they were seen set in */
+    static DWORD prevSlot;
+    __GLcontext *gc = wglGetCurrentGC();
+    if (!done && gc != NULL && gc != g_nullGC) {
+        if (gc->procs.vertex4thQuads != NULL) {
+            had = gc;
+        } else if (had == gc) {
+            const DWORD *base = (const DWORD *)gc, *q = (const DWORD *)&gc->procs.vertex4thQuads, *a = q, *b = q;
+            DWORD n = s_ringN < ICD_RINGCAP ? s_ringN : ICD_RINGCAP;
+            done = 1;
+            while (a > base && a[-1] == 0) a--;
+            while (b + 1 < base + sizeof(*gc) / 4 && b[1] == 0) b++;
+            icdTrace("VERTEX PROCS CLEARED: seen before GL call slot", slot);
+            icdTrace("  the call before it, slot", prevSlot);
+            icdTrace("  gc", (DWORD)gc);
+            icdTrace("  zeroes from gc offset", (DWORD)((const BYTE *)a - (const BYTE *)base));
+            icdTrace("  zeroes to gc offset (last dword)", (DWORD)((const BYTE *)b - (const BYTE *)base));
+            icdTrace("  word before the zeroes", a > base ? a[-1] : 0);
+            icdTrace("  word after the zeroes", b[1]);
+            icdTrace("  beginMode", (DWORD)gc->beginMode);
+            icdTrace("  swTriangles", (DWORD)gc->hwcx.swTriangles);
+            icdTraceTexture(gc, 0);
+            if (s_ring != NULL && !s_capOn && icdCapWrite("C:\\GLWIPE.LOG", s_ring, s_ringN - n, n, ICD_RINGCAP - 1))
+                icdTrace("  GL calls up to here in C:\\GLWIPE.LOG:", n);
+        }
+    }
+    prevSlot = slot;
+}
+
+/* glDrawElements: where its first three vertices are (float glVertexPointer arrays only) */
+static void icdCapVertices(const DWORD *sp)
+{
+    DWORD *r, k, idx, type = sp[3], stride = s_vp[2] ? s_vp[2] : s_vp[0] * 4;
+    const BYTE *ind = (const BYTE *)sp[4];
+    if (s_vp[1] != 0x1406 || s_vp[3] == 0 || sp[2] < 3 || IsBadReadPtr(ind, 12) || (r = icdCapRec()) == NULL) return;
+    r[0] = 0x50000;
+    r[7] = s_vp[0];
+    for (k = 0; k < 3; k++) {
+        const DWORD *v;
+        idx = type == 0x1405 ? ((const DWORD *)ind)[k] : type == 0x1403 ? ((const WORD *)ind)[k] : ind[k];
+        v = (const DWORD *)((const BYTE *)s_vp[3] + idx * stride);
+        r[1 + k * 2] = r[2 + k * 2] = 0xdeadbeef;
+        if (!IsBadReadPtr(v, 8)) { r[1 + k * 2] = v[0]; r[2 + k * 2] = v[1]; }
+    }
+}
+
+/* glTexImage2D / glTexSubImage2D: the arguments the call record has no room for, and some of the pixels */
+static void icdCapPixels(const DWORD *sp, int sub)
+{
+    DWORD *r, w = sub ? sp[5] : sp[4], h = sub ? sp[6] : sp[5];
+    const DWORD *px = (const DWORD *)sp[9];
+    if ((r = icdCapRec()) == NULL) return;
+    r[0] = 0x60000;
+    r[1] = sp[8];                               /* type */
+    r[2] = sp[9];                               /* pixels */
+    r[3] = r[4] = r[5] = r[6] = r[7] = 0xdeadbeef;
+    if (px == NULL || IsBadReadPtr(px, 8)) return;
+    r[3] = px[0]; r[4] = px[1];
+    if (sp[7] == 0x1908 && sp[8] == 0x1401 && w > 0 && h > 0 && !IsBadReadPtr(px, w * h * 4)) {
+        r[5] = px[(h / 4) * w + w / 4];         /* GL_RGBA bytes: a quarter in, the middle, the last pixel */
+        r[6] = px[(h / 2) * w + w / 2];
+        r[7] = px[w * h - 1];
+    }
+}
+
+/* a GL error, as it is raised: into the capture / the last-calls ring, and the first ones into the log */
+void icdTraceGLError(DWORD code)
+{
+    static DWORD n;
+    DWORD *r = icdCapRec();
+    if (r != NULL) { r[0] = 0x70000; r[1] = code; r[2] = r[3] = r[4] = r[5] = r[6] = r[7] = 0; }
+    if (n < 64) { n++; icdTrace("GL error raised", code); }
 }
 
 /* thunk entry: log the call, return the entry to jump to; glGet-style calls get icdGLPostThunk as return address */
@@ -175,11 +299,15 @@ DWORD __stdcall icdGLPre(DWORD tag, DWORD *sp)
     extern void icdGLPostThunk(void);
     DWORD slot = tag & 0x7fff, *r, k;
     DWORD target = (tag & 0x8000) || s_realTable == NULL ? ((DWORD *)__glGetCurrentDispatch())[slot] : s_realTable[slot];
-    if (s_capOn && (r = icdCapRec()) != NULL) {
+    icdTraceWipeCheck(slot);
+    if ((r = icdCapRec()) != NULL) {
         r[0] = tag;
         for (k = 1; k < 8; k++) r[k] = sp[k];
         if (slot == 8 || slot == 311 || slot == 312) icdCapState(slot);    /* glBegin, glDrawArrays, glDrawElements */
-        if (s_postArg[slot] && s_postN < 16) {
+        if (slot == s_slotVertexPointer) for (k = 0; k < 4; k++) s_vp[k] = sp[1 + k];
+        if (slot == 312) icdCapVertices(sp);
+        if (slot == s_slotTexImage2D || slot == s_slotTexSubImage2D) icdCapPixels(sp, slot == s_slotTexSubImage2D);
+        if (s_capOn && s_postArg[slot] && s_postN < 16) {
             s_post[s_postN].ret = sp[0];
             s_post[s_postN].slot = slot;
             s_post[s_postN].ptr = s_postArg[slot] == 0xff ? 0 : sp[s_postArg[slot]];
@@ -255,10 +383,16 @@ void *icdTraceProxy(void *t)
             p[5] = 0xe9; *(DWORD *)(p + 6) = (DWORD)icdGLThunkCommon - (DWORD)(p + 10);   /* jmp common */
             s_proxy[i] = (DWORD)p;
         }
+        for (i = 0; i < 0x150; i++) {
+            if (lstrcmpA(g_glEntryNames[i], "glVertexPointer") == 0) s_slotVertexPointer = i + 1;
+            if (lstrcmpA(g_glEntryNames[i], "glTexImage2D") == 0) s_slotTexImage2D = i + 1;
+            if (lstrcmpA(g_glEntryNames[i], "glTexSubImage2D") == 0) s_slotTexSubImage2D = i + 1;
+        }
         for (k = 0; k < sizeof(post) / sizeof(post[0]); k++)
             for (i = 0; i < 0x150; i++)
                 if (lstrcmpA(g_glEntryNames[i], post[k].name) == 0) s_postArg[i + 1] = post[k].arg;
         s_cap = (DWORD *)VirtualAlloc(NULL, ICD_CAPCAP * 32, MEM_COMMIT, PAGE_READWRITE);
+        s_ring = (DWORD *)VirtualAlloc(NULL, ICD_RINGCAP * 32, MEM_COMMIT, PAGE_READWRITE);
         s_thunksBuilt = 1;
         icdTrace("GL capture ready (Scroll Lock toggles a frame capture), buffer", (DWORD)s_cap);
     }
@@ -267,19 +401,18 @@ void *icdTraceProxy(void *t)
     return s_proxy;
 }
 
-/* the captured frame as text */
-static void icdCapDump(void)
+/* records as text into the file name: count of them from base, starting at first, wrapping at mask + 1 */
+static BOOL icdCapWrite(const char *name, DWORD *base, DWORD first, DWORD count, DWORD mask)
 {
-    char name[32], line[200], *buf;
+    char line[200], *buf;
     DWORD i, n = 0, w, *r;
     HANDLE h;
-    wsprintfA(name, "C:\\GLFRAME%lu.LOG", s_capFrame);
     h = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     buf = (char *)VirtualAlloc(NULL, 1 << 16, MEM_COMMIT, PAGE_READWRITE);
-    if (h == INVALID_HANDLE_VALUE || buf == NULL) { icdTrace("GL capture: cannot write", s_capFrame); return; }
-    for (i = 0; i < s_capN; i++) {
+    if (h == INVALID_HANDLE_VALUE || buf == NULL) return FALSE;
+    for (i = 0; i < count; i++) {
         DWORD slot;
-        r = s_cap + i * 8;
+        r = base + ((first + i) & mask) * 8;
         slot = r[0] & 0x7fff;
         switch (r[0] >> 16) {
         case 0:
@@ -298,6 +431,21 @@ static void icdCapDump(void)
             wsprintfA(line, "  tex0 %ld fmt %08lx hw %08lx  tex1 %ld fmt %08lx hw %08lx  shpal/tmus/swTri/swAll %08lx\r\n",
                       r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
             break;
+        case 8:
+            wsprintfA(line, "  tex0 size %lu x %lu  min %04lx mag %04lx  wrap %04lx %04lx  maxLevel %lu\r\n",
+                      r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+            break;
+        case 5:
+            wsprintfA(line, "  vertices (x y, float bits) %08lx %08lx  %08lx %08lx  %08lx %08lx  size %lu\r\n",
+                      r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+            break;
+        case 6:
+            wsprintfA(line, "  type %08lx pixels %08lx: first %08lx %08lx quarter %08lx middle %08lx last %08lx\r\n",
+                      r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+            break;
+        case 7:
+            wsprintfA(line, "  GL ERROR %08lx\r\n", r[1]);
+            break;
         default:
             wsprintfA(line, "  -> %08lx [%08lx] %08lx %08lx %08lx %08lx %08lx\r\n", r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
             break;
@@ -309,8 +457,42 @@ static void icdCapDump(void)
     WriteFile(h, buf, n, &w, NULL);
     CloseHandle(h);
     VirtualFree(buf, 0, MEM_RELEASE);
+    return TRUE;
+}
+
+/* the captured frame as text */
+static void icdCapDump(void)
+{
+    char name[32];
+    wsprintfA(name, "C:\\GLFRAME%lu.LOG", s_capFrame);
+    if (!icdCapWrite(name, s_cap, 0, s_capN, ICD_CAPCAP - 1)) { icdTrace("GL capture: cannot write", s_capFrame); return; }
     icdTrace("GL capture written: frame file", s_capFrame);
     icdTrace("  calls + records", s_capN);
+}
+
+/* at the first unhandled exception: the GL calls that led to it (C:\GLCRASH.LOG, oldest first) and what the
+** current context would have drawn with */
+static void icdCrashCalls(void)
+{
+    __GLcontext *gc = wglGetCurrentGC();
+    DWORD n = s_ringN < ICD_RINGCAP ? s_ringN : ICD_RINGCAP;
+    if (gc != NULL && gc != g_nullGC && !IsBadReadPtr(gc, sizeof(*gc))) {
+        icdTrace("  gc", (DWORD)gc);
+        icdTrace("  beginMode", (DWORD)gc->beginMode);
+        icdTrace("  renderMode", (DWORD)gc->renderMode);
+        icdTrace("  procs.vertex", (DWORD)gc->procs.vertex);
+        icdTrace("  procs.vertexPoints", (DWORD)gc->procs.vertexPoints);
+        icdTrace("  procs.vertexLStrip", (DWORD)gc->procs.vertexLStrip);
+        icdTrace("  procs.vertex2ndLines", (DWORD)gc->procs.vertex2ndLines);
+        icdTrace("  procs.vertex2ndLLoop", (DWORD)gc->procs.vertex2ndLLoop);
+        icdTrace("  procs.vertex3rdTris", (DWORD)gc->procs.vertex3rdTris);
+        icdTrace("  procs.vertex4thQuads", (DWORD)gc->procs.vertex4thQuads);
+        icdTrace("  procs.vertexPoly", (DWORD)gc->procs.vertexPoly);
+        icdTrace("  swTriangles", (DWORD)gc->hwcx.swTriangles);
+        icdTraceTexture(gc, 0);
+    }
+    if (s_ring == NULL || s_capOn) return;
+    if (icdCapWrite("C:\\GLCRASH.LOG", s_ring, s_ringN - n, n, ICD_RINGCAP - 1)) icdTrace("last GL calls in C:\\GLCRASH.LOG:", n);
 }
 
 DWORD g_icdTexDlN[32], g_icdTexDlBytes[32], g_icdTexEvict, g_icdTexAllocFail;

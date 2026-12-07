@@ -342,6 +342,9 @@ void __fastcall __glSetError(GLenum code)
         abort();
     }
 
+#ifdef ICD_TRACE
+    { extern void icdTraceGLError(unsigned long code); icdTraceGLError(code); }
+#endif
     if (!gc->error) {
         gc->error = code;
     }

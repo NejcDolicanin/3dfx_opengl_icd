@@ -275,7 +275,7 @@ void __fastcall hwTexDownloadLevel(__GLcontext *gc, __GLtextureFxICD *tex, GLuin
 }
 
 /* 6903bb00 (size 547) -- MakeResident: tex->makeResident of the sst texture object: make it resident on a TMU. 
-** Refuse a border / a non-default border colour unless clamped to edge, and palettes the hardware cannot take; reuse
+** Refuse a border, or a non-default border colour under GL_CLAMP, unless clamped to edge, and palettes the hardware cannot take; reuse
 ** a download whose layout fits (onTmu 1 mipmapped, 2 base level only, 3 split trilinear), else download
 ** (MakeResidentRetry) and load (DownloadTexture) */
 GLuint __fastcall MakeResident(__GLcontext *gc, __GLtextureFxICD *tex, GLuint a, GLuint tmu)
@@ -284,9 +284,12 @@ GLuint __fastcall MakeResident(__GLcontext *gc, __GLtextureFxICD *tex, GLuint a,
     GLint fmt, state, want;
     GLuint ok;
 
+    /* a border colour alone only matters where GL_CLAMP can sample it (the original refused it for every wrap mode
+    ** but clamp to edge: Jedi Outcast's placeholder image, repeating with a white border colour, went to software) */
     if ((lvl0->border > 0 ||
-         tex->t.params.borderColor.r != g_defaultBorderR || tex->t.params.borderColor.g != g_defaultBorderG ||
-         tex->t.params.borderColor.b != g_defaultBorderB || tex->t.params.borderColor.a != g_defaultBorderA) &&
+         ((tex->t.params.borderColor.r != g_defaultBorderR || tex->t.params.borderColor.g != g_defaultBorderG ||
+           tex->t.params.borderColor.b != g_defaultBorderB || tex->t.params.borderColor.a != g_defaultBorderA) &&
+          (tex->t.params.sWrapMode == GL_CLAMP || tex->t.params.tWrapMode == GL_CLAMP))) &&
         ((tex->t.params.sWrapMode != GL_CLAMP_TO_EDGE && tex->t.params.sWrapMode != 0x812D) ||     /* (or CLAMP_TO_BORDER) */
          (tex->t.params.tWrapMode != GL_CLAMP_TO_EDGE && tex->t.params.tWrapMode != 0x812D))) {
         TEX_SLOT(tex->t.hwHandle, tmu) = 0;
