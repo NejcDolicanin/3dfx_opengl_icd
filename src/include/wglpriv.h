@@ -188,7 +188,8 @@ void  wglLock(void);                                               /* 6900c940 *
 void  wglUnlock(void);                                             /* 6900c950 */
 LPCRITICAL_SECTION wglNewCritSect(void);                           /* 6900c960 */
 void  __fastcall wglDeleteCritSect(LPCRITICAL_SECTION cs);         /* 6900c990 */
-/* ICD_TRACE builds (nmake EXTRA=/DICD_TRACE): one line per step appended to C:\3DFXOGL.LOG */
+/* ICD_TRACE builds (nmake EXTRA=/DICD_TRACE): one line per step appended to 3DFXOGL.LOG in the root of the Windows
+** drive (C:\3DFXOGL.LOG on a normal install) */
 #ifdef ICD_TRACE
 void icdTrace(const char *msg, DWORD value);
 #define ICD_T(msg, v) icdTrace(msg, (DWORD)(v))
@@ -364,6 +365,7 @@ void      __fastcall wglGlideWinClose(__GLcontext *gc);                         
 GLint     __fastcall wglGlideOpen(__GLcontext *gc);                                   /* 69015619 */
 void      __fastcall wglGlideClose(__GLcontext *gc);                                  /* 69015710 */
 void      __fastcall wglGlideLose(HWND hwnd); void __fastcall wglGlideRestore(HWND hwnd); /* 69015750 / 690157a1 */
+void      __fastcall wglGlideFixWindow(HWND hwnd);                    /* ours: window size after an alt-tab restore */
 GLboolean __fastcall wglGlideWindowSwap(__WGLwindow *w);                              /* 69015553 */
 void      __cdecl wglGlideTrace(const char *fmt, ...);                                /* 690155b0 (empty) */
 void      __fastcall wglGlideInitLFBWindow(__WGLwindow *w, const __WGLmodes *m);      /* 69015200 */

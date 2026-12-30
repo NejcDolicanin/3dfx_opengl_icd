@@ -1091,6 +1091,7 @@ BOOL WINAPI wglSAUseFontOutlinesW(HDC hdc, DWORD first, DWORD count, DWORD listB
 GLint __fastcall wglGlideDescribePixelFormat(HDC hdc, PIXELFORMATDESCRIPTOR *out, int index);
 void __fastcall wglGlideLose(HWND hwnd);
 void __fastcall wglGlideRestore(HWND hwnd);
+void __fastcall wglGlideFixWindow(HWND hwnd);
 void __fastcall wglGlideTexKey(__GLcontext *gc, BYTE *texObj);
 /* wgl/wglhook.c */
 LRESULT CALLBACK wglMonitorWindowChanges(int code, WPARAM wParam, LPARAM lParam);

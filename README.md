@@ -43,7 +43,7 @@ prefix) and `DEVTOOLS` (the `Devtools` folder above).
 ```sh
 tools/vc6build.sh clean
 tools/vc6build.sh all                          # -> build/out/3dfxogl.dll
-EXTRA=/DICD_TRACE tools/vc6build.sh all        # trace build: logs each step to C:\3DFXOGL.LOG
+EXTRA=/DICD_TRACE tools/vc6build.sh all        # trace build: logs each step to 3DFXOGL.LOG in the root of the Windows drive
 ```
 
 Run `clean` before switching between the normal and the trace build.

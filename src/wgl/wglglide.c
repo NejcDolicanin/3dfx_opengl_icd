@@ -247,6 +247,88 @@ static void *s_auxBase;
 static GLint s_auxStride;
 static GLboolean s_auxLockHeld;
 
+/* Alt+Tab safety net, Windows 2000 / XP only (2026-12-29).  Seen in traces from XP with Quake 3: on some starts of
+** the game Alt+Tab does nothing at all in full screen -- no Tab key reaches the game while Alt is held, no hot key
+** message, no task switch -- so the game cannot be left.  (On the starts where it works, the game gets its own
+** Alt+Tab hot key message and the Tab key-up, and DirectDraw, which Glide holds in exclusive mode, minimises the
+** window.)  The cause of the dead starts is not known.  The net: while Glide has the screen, a low-level keyboard
+** hook on a thread of its own notes an Alt+Tab (Tab pressed with Alt held, then Alt released).  The swap looks a
+** quarter of a second later: if the game window is still in front and not minimised, nobody acted on the keys, and
+** the window is minimised (ShowWindowAsync, so it runs from the game's own message loop like any other minimise;
+** Glide then sees the minimise, the swap closes the screen and the desktop mode comes back).  When Windows or
+** DirectDraw did act, nothing is done.  The hook never swallows a key.
+** It lives only while the Glide screen is open; the thread keeps the DLL loaded until it has ended.
+** Windows 9x: not started (no low-level hooks there, and alt-tab works). */
+#ifndef WH_KEYBOARD_LL
+#define WH_KEYBOARD_LL 13
+#endif
+typedef struct { DWORD vkCode, scanCode, flags, time, extra; } wglKeyLL;   /* KBDLLHOOKSTRUCT */
+#define WGL_LLKHF_ALTDOWN   0x20
+#define WGL_LLKHF_UP        0x80
+#define wglIsWinNT()    ((GetVersion() & 0x80000000UL) == 0)
+
+static HANDLE s_keyThread, s_keyStop;
+static volatile LONG s_altTabSeen;      /* Tab went down with Alt held */
+static volatile DWORD s_altTabTick;     /* GetTickCount | 1 when Alt came up after that; 0 = nothing to check */
+
+static LRESULT CALLBACK wglAltTabKeyProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION) {
+        const wglKeyLL *k = (const wglKeyLL *)lParam;
+        if (k->vkCode == VK_TAB) {
+            if (!(k->flags & WGL_LLKHF_UP) && (k->flags & WGL_LLKHF_ALTDOWN)) s_altTabSeen = 1;
+        } else if (k->vkCode == VK_MENU || k->vkCode == VK_LMENU || k->vkCode == VK_RMENU) {
+            if ((k->flags & WGL_LLKHF_UP) && s_altTabSeen) {
+                s_altTabSeen = 0;
+                s_altTabTick = GetTickCount() | 1;
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, wParam, lParam);
+}
+
+static DWORD WINAPI wglAltTabThread(LPVOID self)
+{
+    MSG msg;
+    HHOOK hook = SetWindowsHookExA(WH_KEYBOARD_LL, wglAltTabKeyProc, g_hInstance, 0);
+    ICD_T("Alt+Tab watch: hook (0 = failed)", hook);
+    if (hook != NULL) {
+        /* the hook proc is called from inside PeekMessage */
+        while (MsgWaitForMultipleObjects(1, &s_keyStop, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0)
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { }
+        UnhookWindowsHookEx(hook);
+    }
+    FreeLibraryAndExitThread((HMODULE)self, 0);
+    return 0;
+}
+
+static void wglAltTabWatchStart(void)
+{
+    char path[MAX_PATH];
+    HMODULE self;
+    DWORD id;
+
+    if (!wglIsWinNT() || s_keyThread != NULL) return;
+    if (s_keyStop == NULL && (s_keyStop = CreateEventA(NULL, TRUE, FALSE, NULL)) == NULL) return;
+    ResetEvent(s_keyStop);
+    if (GetModuleFileNameA(g_hInstance, path, sizeof path) == 0) return;
+    if ((self = LoadLibraryA(path)) == NULL) return;        /* the thread's own hold on the DLL */
+    s_altTabSeen = 0;
+    s_altTabTick = 0;
+    s_keyThread = CreateThread(NULL, 0, wglAltTabThread, self, 0, &id);
+    if (s_keyThread == NULL) FreeLibrary(self);
+}
+
+static void wglAltTabWatchStop(void)
+{
+    if (s_keyThread == NULL) return;
+    SetEvent(s_keyStop);
+    WaitForSingleObject(s_keyThread, 1000);
+    CloseHandle(s_keyThread);
+    s_keyThread = NULL;
+    s_altTabTick = 0;
+}
+
 /* 690150e3 -- open the Glide screen on the window (parent window for child windows) */
 GLint __fastcall wglGlideWinOpen(__GLcontext *gc, GLint resolution)
 {
@@ -281,6 +363,7 @@ GLint __fastcall wglGlideWinOpen(__GLcontext *gc, GLint resolution)
     if (ctx != 0) __glLodBiasRestore(gc);                   /* GL_TEXTURE_LOD_BIAS (OpenGL 1.4) into the new Glide context */
     if (ctx == 0) return -1;
     wglDisplayNotifyOpen();
+    wglAltTabWatchStart();
     return ctx;
 }
 
@@ -289,6 +372,7 @@ void __fastcall wglGlideWinClose(__GLcontext *gc)
 {
     FxBool closed;
 
+    wglAltTabWatchStop();
     ICD_T("wglGlideWinClose ctx", gc->hwcx.glideContext); ICD_T("  LFB locks held", ICD_LFB_N);
     ICD_T("  Glide lost flag (1 = lost-path close)",
           gc->hwcx.cmdTransportInfo != NULL ? **gc->hwcx.cmdTransportInfo->ptrLostContext : 0xffffffff);
@@ -302,6 +386,87 @@ void __fastcall wglGlideWinClose(__GLcontext *gc)
 ** Returns a GLboolean (mov al,1), as the callers (drv.c, wglstub.c, wglstand.c) read it. */
 static GLboolean wglGlideReopen(__GLcontext *gc);
 static DWORD s_reopenTick;              /* GetTickCount of the swap's last reopen */
+static HWND s_glideHwnd;                /* the window of the last fullscreen open */
+
+/* What an alt-tab restore has to put back on Windows 2000 / XP (2026-12-29, from two traces on XP).  There, when
+** the game loses the foreground, DirectDraw (Glide's exclusive mode) restores the desktop mode before WM_ACTIVATE
+** reaches the hook, sizes the game window to the desktop and minimises it.  On the way back the hook reopens Glide
+** at the game's mode and Windows then restores the window at the desktop's size: a 2560 x 1080 window and drawable
+** on a 1792 x 768 screen.  And a game that sets its gamma through Windows (SetDeviceGammaRamp; the display driver
+** writes it to the card while Glide owns the screen) finds Glide's default ramp in the card after the reopen, with
+** nothing to send the game's ramp again.  On Windows 9x the window keeps its size.
+** Until a restore happens the only additions are two calls at the first open (window rectangle, Windows ramp). */
+/* Both repairs run on Windows NT / 2000 / XP only (wglIsWinNT): Windows 9x restores correctly and keeps the
+** original path */
+
+static RECT s_glideWndRect;             /* the game window's rectangle when Glide was first opened on it */
+static GLboolean s_glideWndRectValid;
+static GLboolean s_fixWindowPending;    /* set by the restore; cleared once the restored window was checked */
+static WORD s_winRampOpen[3][256];      /* the gamma ramp Windows reported when Glide was first opened */
+static GLboolean s_winRampOpenValid;
+
+/* the gamma ramp as Windows reports it (GetDeviceGammaRamp is not in the import library the DLL is linked with) */
+static GLboolean wglGetWindowsRamp(WORD ramp[3][256])
+{
+    typedef BOOL (WINAPI *GetRampFn)(HDC, LPVOID);
+    GetRampFn getRamp = (GetRampFn)GetProcAddress(GetModuleHandleA("GDI32.DLL"), "GetDeviceGammaRamp");
+    HDC hdc;
+    BOOL ok;
+
+    if (getRamp == NULL) return GL_FALSE;
+    hdc = GetDC(NULL);
+    ok = getRamp(hdc, ramp);
+    ReleaseDC(NULL, hdc);
+    return (GLboolean)(ok != 0);
+}
+
+/* after a reopen: when the game has changed the Windows gamma ramp since Glide was first opened and did not use the
+** WGL_3DFX gamma extension (wglReloadGammaRamp has sent that ramp again), load the Windows ramp into the card, the
+** way wglReloadGammaRamp loads the extension's.  Nothing is read or kept while the game runs. */
+static void wglGlideRestoreWindowsRamp(__GLcontext *gc)
+{
+    static WORD ramp[3][256];
+    GLuint r[256], g[256], b[256];
+    GLint n, i, c, step;
+
+    if (!s_winRampOpenValid || !wglIsWinNT()) return;
+    for (c = 0; c < 3; c++)
+        for (i = 0; i < 256; i++)
+            if (gc->hwcx.gammaRamp[c][i] != 0) return;      /* the game's own 3dfx ramp */
+    if (!wglGetWindowsRamp(ramp)) return;
+    if (memcmp(ramp, s_winRampOpen, sizeof ramp) == 0) return;      /* the game did not set one */
+    n = grGetInteger(GR_GAMMA_TABLE_ENTRIES);
+    if (n <= 0 || n > 256) return;
+    step = 256 / n;
+    for (i = 0; i < n; i++) {
+        r[i] = ramp[0][i * step] >> 8;
+        g[i] = ramp[1][i * step] >> 8;
+        b[i] = ramp[2][i * step] >> 8;
+    }
+    ICD_T("wglGlideRestoreWindowsRamp: loading red[n/4]", r[n / 4]);
+    grLoadGammaTable(n, r, g, b);
+}
+
+/* wglGlideFixWindow: once after an alt-tab restore, when the window is no longer minimised, give it the rectangle
+** it had when Glide was opened on it (see above).  From the WM_ACTIVATE hook, so that the game handles its
+** activation with the window right, and from the swap. */
+void __fastcall wglGlideFixWindow(HWND hwnd)
+{
+    __GLcontext *gc = g_glideOwnerGC;
+    RECT r;
+
+    if (!s_fixWindowPending || !s_glideWndRectValid || !wglIsWinNT()) return;
+    if (gc == NULL || gc == g_nullGC || gc->fx.glideOpen == 0) return;
+    if (hwnd != s_glideHwnd || hwnd != GC_imports_wscx(gc)->window->hwnd) return;
+    if (IsIconic(hwnd)) return;                 /* not restored yet: the next WM_ACTIVATE or swap */
+    s_fixWindowPending = GL_FALSE;
+    if (!GetWindowRect(hwnd, &r) || EqualRect(&r, &s_glideWndRect)) return;
+    ICD_T("wglGlideFixWindow: window w | h << 16 was", ((r.right - r.left) & 0xffff) | ((r.bottom - r.top) << 16));
+    ICD_T("  set back to", ((s_glideWndRect.right - s_glideWndRect.left) & 0xffff) |
+                           ((s_glideWndRect.bottom - s_glideWndRect.top) << 16));
+    SetWindowPos(hwnd, NULL, s_glideWndRect.left, s_glideWndRect.top, s_glideWndRect.right - s_glideWndRect.left,
+                 s_glideWndRect.bottom - s_glideWndRect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
 
 GLboolean __fastcall wglGlideWindowSwap(__WGLwindow *w)
 {
@@ -328,6 +493,21 @@ GLboolean __fastcall wglGlideWindowSwap(__WGLwindow *w)
         s_reopenTick = GetTickCount();
         ICD_T("wglGlideWindowSwap: closed in the foreground, reopen", w->hwnd);
         wglGlideReopen(gc);
+    }
+    if (*open != 0 && s_fixWindowPending) wglGlideFixWindow(w->hwnd);
+    if (s_altTabTick != 0 && GetTickCount() - s_altTabTick >= 250) {
+        /* an Alt+Tab ended a quarter of a second ago (wglAltTabKeyProc): still in front = nobody acted on it */
+        s_altTabTick = 0;
+        if (*open != 0 && s_glideHwnd != NULL && GetForegroundWindow() == s_glideHwnd && !IsIconic(s_glideHwnd)) {
+            /* ShowWindowAsync: the minimise runs when the game next reads its messages, as a real one would.
+            ** Not WM_SYSCOMMAND SC_MINIMIZE: Windows drops that for a window without a minimise box, which a
+            ** full screen game window is (tried first, 2026-12-29: 18 requests, none acted on).  Looked up by
+            ** name: Windows 95 has no ShowWindowAsync and the DLL must still load there */
+            typedef BOOL (WINAPI *ShowAsyncFn)(HWND, int);
+            ShowAsyncFn showAsync = (ShowAsyncFn)GetProcAddress(GetModuleHandleA("USER32.DLL"), "ShowWindowAsync");
+            ICD_T("Alt+Tab left the game in front: minimising the window", s_glideHwnd);
+            if (showAsync != NULL) showAsync(s_glideHwnd, SW_MINIMIZE);
+        }
     }
     return GL_TRUE;
 }
@@ -363,11 +543,20 @@ static void wglGlideResync(__GLcontext *gc, GLboolean flush)
     __GLtexMgrICD *texMgr = gc->texMgr;
 
     wglReloadGammaRamp(gc);
+    wglGlideRestoreWindowsRamp(gc);                                     /* fix: a ramp set through Windows */
     (*texMgr->reset)(gc, gc->texMgr);                                   /* 6903b7a0: rebuild the texture heaps */
     gc->hwcx.sharedPaletteLoaded = 0;
     if (gc->hwcx.paletteTexture != NULL) {
         gc->hwcx.paletteTexture->paletteLoaded = 0;
         gc->hwcx.paletteTexture = NULL;
+    }
+    /* fix: the disc texture of the round points (hwBeginSpritePoints loads it once, flag_355bd) is not in the texture
+    ** heaps, so nothing loaded it again after a reopen: Quake 2's particles came out only on the bands of the chip
+    ** whose memory still held it.  Windows NT only, like the other alt-tab repairs: Windows 9x keeps the original
+    ** path. */
+    if (wglIsWinNT()) {
+        ICD_T("wglGlideResync: disc texture to be loaded again, flag was", gc->hwcx.flag_355bd);
+        gc->hwcx.flag_355bd = 0;
     }
     gc->dirtyMask |= __GL_DIRTY_HWTEXTURE_ICD;                         /* bound textures: resident, sourced again */
     gc->beginMode = __GL_NEED_VALIDATE;
@@ -379,8 +568,6 @@ static void wglGlideResync(__GLcontext *gc, GLboolean flush)
 /* 69015619 -- open the fullscreen Glide window for a gc: choose the mode, open, record
 ** the screen size (gc->maxViewport = screen), hook the window swap.  -1 on failure.
 */
-
-static HWND s_glideHwnd;                /* the window of the last fullscreen open */
 
 GLint __fastcall wglGlideOpen(__GLcontext *gc)
 {
@@ -400,6 +587,16 @@ GLint __fastcall wglGlideOpen(__GLcontext *gc)
         res = gc->hwcx.resolution;
     } else {
         res = wglGlideChooseResolution(gc);
+        if (gc->fx.glideOpen == 0) {
+            /* the window this mode is chosen from: the rectangle an alt-tab restore puts back (wglGlideFixWindow) */
+            s_glideWndRectValid = (GLboolean)(!(GetWindowLongA(w->hwnd, GWL_STYLE) & WS_CHILD) &&
+                                              GetWindowRect(w->hwnd, &s_glideWndRect));
+            s_fixWindowPending = GL_FALSE;
+            if (!reopened && wglIsWinNT())                  /* the ramp before the game sets its own */
+                s_winRampOpenValid = wglGetWindowsRamp(s_winRampOpen);
+            ICD_T("wglGlideOpen: Windows ramp kept (0 = none)", s_winRampOpenValid);
+            ICD_T("  red[64]", s_winRampOpen[0][64]);
+        }
     }
     ICD_T("wglGlideOpen resolution (0xff = none)", res);
     if (res == 0xff) {
@@ -494,6 +691,7 @@ static GLboolean wglGlideReopen(__GLcontext *gc)
     if (ctx != 0 && ctx != -1) {
         wglGlideResync(gc, GL_TRUE);
         gc->fx.glideOpen = 1;
+        s_fixWindowPending = GL_TRUE;           /* the window may come back at the desktop's size */
     } else {
         gc->fx.glideOpen = 0;
     }

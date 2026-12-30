@@ -73,6 +73,7 @@ LRESULT CALLBACK wglMonitorWindowChanges(int code, WPARAM wParam, LPARAM lParam)
             } else {
                 wglDebugPrintf("LOWORD(callBackMessage->wParam) == WA_ACTIVE\n");
                 wglGlideRestore(msg->hwnd);
+                wglGlideFixWindow(msg->hwnd);       /* fix: Windows 2000 / XP bring the window back at the desktop's size */
             }
         }
         wglDebugPrintf("<< wglMonitorWindowChanges( WM_ACTIVATE), thread %x\n", GetCurrentThreadId() & 0xffff);

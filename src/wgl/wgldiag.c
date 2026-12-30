@@ -19,13 +19,27 @@
 LONG g_icdLfbLocks;
 #endif
 #ifdef ICD_TRACE
-/* trace build only: append "msg value" to C:\3DFXOGL.LOG; the file is closed every time so the
+/* trace build only: open the log, 3DFXOGL.LOG in the root of the Windows drive (C:\3DFXOGL.LOG on a normal
+** install; a second Windows on another drive letter may have no writable C:) */
+static HANDLE icdLogOpen(void)
+{
+    static char path[] = "C:\\3DFXOGL.LOG";
+    static BOOL known;
+    char win[MAX_PATH];
+    if (!known) {
+        if (GetWindowsDirectoryA(win, sizeof win) >= 2 && win[1] == ':') path[0] = win[0];
+        known = TRUE;
+    }
+    return CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+/* trace build only: append "msg value" to the log; the file is closed every time so the
 ** lines survive a crash.  Kernel32 only (safe inside DllMain). */
 void icdTrace(const char *msg, DWORD value)
 {
     char line[160];
     DWORD n, w;
-    HANDLE h = CreateFileA("C:\\3DFXOGL.LOG", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = icdLogOpen();
     if (h == INVALID_HANDLE_VALUE) return;
     SetFilePointer(h, 0, NULL, FILE_END);
     n = (DWORD)wsprintfA(line, "[%08lx] %s %08lx\r\n", GetCurrentThreadId(), msg, value);
@@ -37,7 +51,7 @@ void icdTrace(const char *msg, DWORD value)
 static void icdTraceRaw(const char *s)
 {
     DWORD w;
-    HANDLE h = CreateFileA("C:\\3DFXOGL.LOG", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = icdLogOpen();
     if (h == INVALID_HANDLE_VALUE) return;
     SetFilePointer(h, 0, NULL, FILE_END);
     WriteFile(h, s, (DWORD)lstrlenA(s), &w, NULL);
